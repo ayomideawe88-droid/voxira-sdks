@@ -8,11 +8,15 @@ Official Python client for **Voxira Verify** — cancelable voice biometrics, de
 pip install voxira
 ```
 
+Install directly from GitHub before PyPI release:
 
 ```bash
-pip install "git+[https://github.com/ayomideawe88-droid/voxira-sdks.git#subdirectory=python]
+pip install "git+[https://github.com/ayomideawe88-droid/voxira-sdks.git#subdirectory=python](https://github.com/ayomideawe88-droid/voxira-sdks.git#subdirectory=python)"
+```
 
+## 5-Minute FastAPI Integration
 
+```python
 import os
 from fastapi import Depends, FastAPI, File, Form, UploadFile
 from voxira import AsyncVoxiraClient, require_voxira_jwt
@@ -69,3 +73,4 @@ async def approve_payout(
 ):
     # Offline ES256 JWKS verification succeeded — claims["sub"] is the verified user_id
     return {"approved_for": claims["sub"], "capture": claims["capture_integrity"]}
+```
