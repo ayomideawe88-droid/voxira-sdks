@@ -6,3 +6,6 @@ Official Python client for **Voxira Verify** — cancelable voice biometrics, de
 
 ```bash
 pip install voxira
+
+```bash
+pip install "git+[https://github.com/ayomideawe88-droid/voxira-sdks.git#subdirectory=python]
