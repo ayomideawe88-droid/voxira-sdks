@@ -1,0 +1,40 @@
+name: Check & Publish Node SDK (npm)
+
+on:
+  push:
+    paths: ["js/**"]
+  release:
+    types: [published]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install dependencies & verify ESM syntax
+        working-directory: js
+        run: |
+          npm install
+          node --check index.js
+          node -e "import('./index.js').then(m => console.log('Exports:', Object.keys(m)))"
+
+  publish-npm:
+    needs: check
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'js-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+      - working-directory: js
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
