@@ -1,0 +1,40 @@
+name: Build & Publish Python SDK (PyPI)
+
+on:
+  push:
+    paths: ["python/**"]
+  release:
+    types: [published]
+
+jobs:
+  check-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build tools & check import
+        working-directory: python
+        run: |
+          pip install --upgrade build httpx "PyJWT[crypto]"
+          python -c "import voxira; print('Loaded voxira', voxira.__version__)"
+          python -m build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: python/dist/
+
+  publish-pypi:
+    needs: check-and-build
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'py-v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
