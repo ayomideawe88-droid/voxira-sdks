@@ -19,7 +19,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://voxira-ai.com"
 Documentation = "https://voxira-ai.com/docs"
-Repository = "https://github.com/YOUR_GITHUB_USERNAME/voxira-sdks"
+Repository = "https://github.com/ayomideawe88-droid/voxira-sdks"
 
 [tool.hatch.build.targets.wheel]
 packages = ["voxira"]
