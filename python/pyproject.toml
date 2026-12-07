@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "voxira"
+version = "1.0.0"
+description = "Official Python SDK for Voxira Verify — Voice Biometrics, Anti-Spoofing & ES256 Verification JWTs"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "Voxira AI", email = "hello@voxira-ai.com" }]
+keywords = ["voxira", "voice-biometrics", "anti-spoofing", "authentication", "jwt", "fastapi"]
+dependencies = [
+  "httpx>=0.27.0",
+  "PyJWT[crypto]>=2.8.0",
+]
+
+[project.urls]
+Homepage = "https://voxira-ai.com"
+Documentation = "https://voxira-ai.com/docs"
+Repository = "https://github.com/YOUR_GITHUB_USERNAME/voxira-sdks"
+
+[tool.hatch.build.targets.wheel]
+packages = ["voxira"]
