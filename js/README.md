@@ -6,8 +6,11 @@ Official JavaScript/TypeScript SDK for **Voxira Verify** — Voice Biometrics, A
 
 ```bash
 npm install @voxira/sdk
+```
 
+## 5-Minute Express Integration
 
+```JavaScript
 import express from 'express';
 import multer from 'multer';
 import { VoxiraClient, voxiraJwtMiddleware } from '@voxira/sdk';
