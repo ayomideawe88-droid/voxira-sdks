@@ -1,0 +1,42 @@
+{
+  "name": "@voxira/sdk",
+  "version": "1.0.0",
+  "description": "Official Node.js & TypeScript SDK for Voxira Verify — Voice Biometrics, Anti-Spoofing & ES256 JWT Verification",
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "jose": "^5.9.6"
+  },
+  "keywords": [
+    "voxira",
+    "voice-biometrics",
+    "anti-spoofing",
+    "authentication",
+    "jwt",
+    "express"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ayomideawe88-droid/voxira-sdks.git",
+    "directory": "js"
+  }
+}
