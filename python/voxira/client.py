@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import functools
+import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
-from typing import Any, BinaryIO, Optional, Sequence, Union
+from typing import Any, BinaryIO, Callable, Optional, Sequence, Union
 
 import httpx
 import jwt
@@ -22,7 +25,19 @@ class VoxiraError(Exception):
 
 
 class VoxiraAuthError(VoxiraError):
-    """Raised on 401/403 API key or invalid verification_jwt errors."""
+    """Raised on 401/403 API key, invalid JWT, or blocked agent-policy verdicts."""
+
+
+class VoxiraActionPausedError(VoxiraError):
+    """
+    Raised by @voxira.guard_tool when Voxira Control pauses a high-risk AI agent
+    tool call with ACTION_PENDING_BIOMETRIC_PROOF until a human approves via voice.
+    """
+
+    def __init__(self, message: str, *, decision: dict[str, Any]):
+        super().__init__(message, status_code=202, payload=decision)
+        self.decision = decision
+        self.biometric_gate = decision.get("biometric_gate") or {}
 
 
 class VoxiraValidationError(VoxiraError):
@@ -31,6 +46,11 @@ class VoxiraValidationError(VoxiraError):
 
 class VoxiraRateLimitError(VoxiraError):
     """Raised on 429 rate-limit, quota, or account-lockout responses."""
+
+
+def canonical_args_sha256(arguments: dict[str, Any]) -> str:
+    canon = json.dumps(arguments or {}, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(canon).hexdigest()
 
 
 def _parse_response(resp: httpx.Response) -> dict[str, Any]:
@@ -100,7 +120,29 @@ class _BaseVoxira:
 
     @property
     def _headers(self) -> dict[str, str]:
-        return {"X-API-Key": self.api_key, "User-Agent": "voxira-python/1.0.0"}
+        return {"X-API-Key": self.api_key, "User-Agent": "voxira-python/1.1.0"}
+
+    def _decode_es256(
+        self,
+        token: str,
+        *,
+        audience: Optional[str] = None,
+        issuer: Optional[str] = None,
+    ) -> dict[str, Any]:
+        aud = audience or self.tenant_id
+        iss = (issuer or self.base_url).rstrip("/")
+        try:
+            signing_key = self._jwk_client.get_signing_key_from_jwt(token)
+            return jwt.decode(
+                token,
+                signing_key.key,
+                algorithms=["ES256"],
+                audience=aud if aud else None,
+                issuer=iss,
+                options={"verify_aud": bool(aud)},
+            )
+        except Exception as exc:
+            raise VoxiraAuthError(f"Invalid Voxira ES256 JWT: {exc}", status_code=401) from exc
 
     def verify_jwt(
         self,
@@ -110,35 +152,48 @@ class _BaseVoxira:
         expected_user_id: Optional[str] = None,
         issuer: Optional[str] = None,
     ) -> dict[str, Any]:
-        """
-        Cryptographically verifies a Voxira ES256 verification_jwt offline using
-        Voxira's cached public JWKS endpoint. Zero network latency after first fetch.
-        """
-        aud = audience or self.tenant_id
-        iss = (issuer or self.base_url).rstrip("/")
-        try:
-            signing_key = self._jwk_client.get_signing_key_from_jwt(token)
-            options = {"verify_aud": bool(aud)}
-            payload = jwt.decode(
-                token,
-                signing_key.key,
-                algorithms=["ES256"],
-                audience=aud if aud else None,
-                issuer=iss,
-                options=options,
-            )
-        except Exception as exc:
-            raise VoxiraAuthError(f"Invalid Voxira verification_jwt: {exc}", status_code=401) from exc
-
+        """Verifies a Voxira Verify ES256 verification_jwt offline via public JWKS."""
+        payload = self._decode_es256(token, audience=audience, issuer=issuer)
         if payload.get("verified") is not True:
             raise VoxiraAuthError("Token is not a verified Voxira PASS assertion.", status_code=401)
         if expected_user_id and str(payload.get("sub", "")).lower() != expected_user_id.strip().lower():
             raise VoxiraAuthError("Token subject does not match expected user_id.", status_code=403)
         return payload
 
+    def verify_execution_jwt(
+        self,
+        token: str,
+        *,
+        tool_name: str,
+        arguments: Optional[dict[str, Any]] = None,
+        audience: Optional[str] = None,
+        issuer: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        Verifies a Voxira Control ES256 voxira_exec_jwt offline and enforces
+        cryptographic argument binding (args_sha256) so jailbroken agents cannot
+        tamper with amounts or recipients after human approval.
+        """
+        payload = self._decode_es256(token, audience=audience, issuer=issuer)
+        if payload.get("token_use") != "voxira_agent_execution" or payload.get("approved") is not True:
+            raise VoxiraAuthError("Token is not a valid Voxira agent execution token.", status_code=401)
+        if str(payload.get("tool", "")).lower() != tool_name.strip().lower():
+            raise VoxiraAuthError(
+                f"Execution token bound to tool '{payload.get('tool')}', not '{tool_name}'.",
+                status_code=403,
+            )
+        if arguments is not None:
+            expected_hash = canonical_args_sha256(arguments)
+            if payload.get("args_sha256") != expected_hash:
+                raise VoxiraAuthError(
+                    "Execution token argument hash mismatch (parameter tampering detected).",
+                    status_code=403,
+                )
+        return payload
+
 
 class VoxiraClient(_BaseVoxira):
-    """Synchronous client for Django, Flask, scripts, and background workers."""
+    """Synchronous client for Django, Flask, scripts, and AI agent tool runners."""
 
     def __init__(self, api_key: Optional[str] = None, **kwargs: Any):
         super().__init__(api_key, **kwargs)
@@ -153,11 +208,15 @@ class VoxiraClient(_BaseVoxira):
     def __exit__(self, *args: Any) -> None:
         self.close()
 
+    # ── Voxira Verify (Biometrics) ───────────────────────────────────────────
     def get_anchor_words(self, user_id: str) -> dict[str, Any]:
         return _parse_response(self._client.get("/api/v1/auth/anchor-words", params={"user_id": user_id}))
 
     def check_username(self, user_id: str) -> dict[str, Any]:
         return _parse_response(self._client.get("/api/v1/auth/check-username", params={"user_id": user_id}))
+
+    def get_voiceprint_status(self, user_id: str) -> dict[str, Any]:
+        return _parse_response(self._client.get(f"/api/v1/auth/status/{user_id}"))
 
     def list_voiceprints(self) -> dict[str, Any]:
         return _parse_response(self._client.get("/api/v1/auth/my-voiceprints"))
@@ -170,6 +229,7 @@ class VoxiraClient(_BaseVoxira):
         anchor_word_1: str,
         anchor_word_2: str,
         consent: bool = True,
+        allow_overwrite: bool = False,
         capture_meta: Optional[Union[str, dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         files = [("files", _read_audio(c, f"clip_{i + 1}.wav")) for i, c in enumerate(clips)]
@@ -178,6 +238,7 @@ class VoxiraClient(_BaseVoxira):
             "anchor_word_1": anchor_word_1.strip().upper(),
             "anchor_word_2": anchor_word_2.strip().upper(),
             "consent": "true" if consent else "false",
+            "allow_overwrite": "true" if allow_overwrite else "false",
         }
         meta_str = _encode_capture_meta(capture_meta)
         if meta_str:
@@ -207,9 +268,125 @@ class VoxiraClient(_BaseVoxira):
     def erase_voiceprint(self, user_id: str) -> dict[str, Any]:
         return _parse_response(self._client.delete(f"/api/v1/auth/voiceprint/{user_id}"))
 
+    # ── Voxira Shield & Control (AI Agent Firewall & Execution Gate) ─────────
+    def screen_audio(
+        self,
+        *,
+        agent_id: str = "voice_agent_default",
+        audio: Optional[AudioInput] = None,
+        transcript: str = "",
+        capture_meta: Optional[Union[str, dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        data = {"agent_id": agent_id, "transcript": transcript}
+        meta_str = _encode_capture_meta(capture_meta)
+        if meta_str:
+            data["capture_meta"] = meta_str
+        files = {"file": _read_audio(audio, "turn.wav")} if audio is not None else None
+        return _parse_response(self._client.post("/api/v1/agent/screen-audio", data=data, files=files))
+
+    def authorize(
+        self,
+        *,
+        tool_name: str,
+        arguments: Optional[dict[str, Any]] = None,
+        amount: float = 0.0,
+        currency: str = "NGN",
+        agent_id: str = "voice_agent_default",
+        untrusted_input: bool = True,
+        sensitive_data_access: bool = True,
+        state_changing_action: bool = True,
+        caller_transcript: str = "",
+        spoof_detected: bool = False,
+        capture_integrity: str = "server_upload",
+        verification_jwt: str = "",
+        expected_approver_id: str = "",
+    ) -> dict[str, Any]:
+        body = {
+            "agent_id": agent_id,
+            "tool_name": tool_name,
+            "arguments": arguments or {},
+            "amount": float(amount),
+            "currency": currency.upper(),
+            "untrusted_input": untrusted_input,
+            "sensitive_data_access": sensitive_data_access,
+            "state_changing_action": state_changing_action,
+            "caller_transcript": caller_transcript,
+            "spoof_detected": spoof_detected,
+            "capture_integrity": capture_integrity,
+            "verification_jwt": verification_jwt,
+            "expected_approver_id": expected_approver_id,
+        }
+        return _parse_response(self._client.post("/api/v1/agent/authorize", json=body))
+
+    def get_policy(self) -> dict[str, Any]:
+        return _parse_response(self._client.get("/api/v1/agent/policy"))
+
+    def update_policy(self, **policy_updates: Any) -> dict[str, Any]:
+        return _parse_response(self._client.put("/api/v1/agent/policy", json=policy_updates))
+
+    def get_audit_logs(self, limit: int = 40) -> dict[str, Any]:
+        return _parse_response(self._client.get("/api/v1/agent/audit", params={"limit": limit}))
+
+    def reset_circuit_breaker(self, agent_id: str) -> dict[str, Any]:
+        return _parse_response(self._client.post("/api/v1/agent/circuit-breaker/reset", json={"agent_id": agent_id}))
+
+    def guard_tool(
+        self,
+        *,
+        tool_name: Optional[str] = None,
+        agent_id: str = "voice_agent_default",
+        amount_param: str = "amount",
+        currency: str = "NGN",
+        jwt_param: str = "voxira_jwt",
+        approver_param: str = "user_id",
+        sensitive_data_access: bool = True,
+        state_changing_action: bool = True,
+    ) -> Callable:
+        """
+        1-line deterministic decorator for AI agent / MCP tool functions.
+        Pauses with VoxiraActionPausedError if voice biometric proof is required,
+        blocks immediately on policy/injection/spoof failure, and only executes
+        the wrapped function once Voxira approves.
+        """
+        def _decorator(fn: Callable) -> Callable:
+            sig = inspect.signature(fn)
+            resolved_tool = tool_name or fn.__name__
+
+            @functools.wraps(fn)
+            def _wrapper(*args: Any, **kwargs: Any) -> Any:
+                v_jwt = str(kwargs.pop(jwt_param, "") or "")
+                caller_txt = str(kwargs.pop("caller_transcript", "") or "")
+                bound = sig.bind(*args, **kwargs)
+                bound.apply_defaults()
+                arg_map = dict(bound.arguments)
+                amt = float(arg_map.get(amount_param, 0.0) or 0.0)
+                approver = str(arg_map.get(approver_param, "") or "")
+
+                decision = self.authorize(
+                    agent_id=agent_id,
+                    tool_name=resolved_tool,
+                    arguments=arg_map,
+                    amount=amt,
+                    currency=currency,
+                    sensitive_data_access=sensitive_data_access,
+                    state_changing_action=state_changing_action,
+                    caller_transcript=caller_txt,
+                    verification_jwt=v_jwt,
+                    expected_approver_id=approver,
+                )
+                status = decision.get("status")
+                if status == "ACTION_PENDING_BIOMETRIC_PROOF":
+                    raise VoxiraActionPausedError(decision.get("message", "Biometric proof required."), decision=decision)
+                if not decision.get("approved"):
+                    raise VoxiraAuthError(decision.get("message", f"Tool '{resolved_tool}' blocked by Voxira."), status_code=403, payload=decision)
+                return fn(*args, **kwargs)
+
+            return _wrapper
+        return _decorator
+
 
 class AsyncVoxiraClient(_BaseVoxira):
-    """Asynchronous client for FastAPI, Starlette, and asyncio services."""
+    """Asynchronous client for FastAPI, Starlette, LiveKit, and async AI agent runtimes."""
 
     def __init__(self, api_key: Optional[str] = None, **kwargs: Any):
         super().__init__(api_key, **kwargs)
@@ -224,11 +401,15 @@ class AsyncVoxiraClient(_BaseVoxira):
     async def __aexit__(self, *args: Any) -> None:
         await self.aclose()
 
+    # ── Voxira Verify (Biometrics) ───────────────────────────────────────────
     async def get_anchor_words(self, user_id: str) -> dict[str, Any]:
         return _parse_response(await self._client.get("/api/v1/auth/anchor-words", params={"user_id": user_id}))
 
     async def check_username(self, user_id: str) -> dict[str, Any]:
         return _parse_response(await self._client.get("/api/v1/auth/check-username", params={"user_id": user_id}))
+
+    async def get_voiceprint_status(self, user_id: str) -> dict[str, Any]:
+        return _parse_response(await self._client.get(f"/api/v1/auth/status/{user_id}"))
 
     async def list_voiceprints(self) -> dict[str, Any]:
         return _parse_response(await self._client.get("/api/v1/auth/my-voiceprints"))
@@ -241,6 +422,7 @@ class AsyncVoxiraClient(_BaseVoxira):
         anchor_word_1: str,
         anchor_word_2: str,
         consent: bool = True,
+        allow_overwrite: bool = False,
         capture_meta: Optional[Union[str, dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         files = [("files", _read_audio(c, f"clip_{i + 1}.wav")) for i, c in enumerate(clips)]
@@ -249,6 +431,7 @@ class AsyncVoxiraClient(_BaseVoxira):
             "anchor_word_1": anchor_word_1.strip().upper(),
             "anchor_word_2": anchor_word_2.strip().upper(),
             "consent": "true" if consent else "false",
+            "allow_overwrite": "true" if allow_overwrite else "false",
         }
         meta_str = _encode_capture_meta(capture_meta)
         if meta_str:
@@ -278,6 +461,119 @@ class AsyncVoxiraClient(_BaseVoxira):
     async def erase_voiceprint(self, user_id: str) -> dict[str, Any]:
         return _parse_response(await self._client.delete(f"/api/v1/auth/voiceprint/{user_id}"))
 
+    # ── Voxira Shield & Control (AI Agent Firewall & Execution Gate) ─────────
+    async def screen_audio(
+        self,
+        *,
+        agent_id: str = "voice_agent_default",
+        audio: Optional[AudioInput] = None,
+        transcript: str = "",
+        capture_meta: Optional[Union[str, dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        data = {"agent_id": agent_id, "transcript": transcript}
+        meta_str = _encode_capture_meta(capture_meta)
+        if meta_str:
+            data["capture_meta"] = meta_str
+        files = {"file": _read_audio(audio, "turn.wav")} if audio is not None else None
+        return _parse_response(await self._client.post("/api/v1/agent/screen-audio", data=data, files=files))
+
+    async def authorize(
+        self,
+        *,
+        tool_name: str,
+        arguments: Optional[dict[str, Any]] = None,
+        amount: float = 0.0,
+        currency: str = "NGN",
+        agent_id: str = "voice_agent_default",
+        untrusted_input: bool = True,
+        sensitive_data_access: bool = True,
+        state_changing_action: bool = True,
+        caller_transcript: str = "",
+        spoof_detected: bool = False,
+        capture_integrity: str = "server_upload",
+        verification_jwt: str = "",
+        expected_approver_id: str = "",
+    ) -> dict[str, Any]:
+        body = {
+            "agent_id": agent_id,
+            "tool_name": tool_name,
+            "arguments": arguments or {},
+            "amount": float(amount),
+            "currency": currency.upper(),
+            "untrusted_input": untrusted_input,
+            "sensitive_data_access": sensitive_data_access,
+            "state_changing_action": state_changing_action,
+            "caller_transcript": caller_transcript,
+            "spoof_detected": spoof_detected,
+            "capture_integrity": capture_integrity,
+            "verification_jwt": verification_jwt,
+            "expected_approver_id": expected_approver_id,
+        }
+        return _parse_response(await self._client.post("/api/v1/agent/authorize", json=body))
+
+    async def get_policy(self) -> dict[str, Any]:
+        return _parse_response(await self._client.get("/api/v1/agent/policy"))
+
+    async def update_policy(self, **policy_updates: Any) -> dict[str, Any]:
+        return _parse_response(await self._client.put("/api/v1/agent/policy", json=policy_updates))
+
+    async def get_audit_logs(self, limit: int = 40) -> dict[str, Any]:
+        return _parse_response(await self._client.get("/api/v1/agent/audit", params={"limit": limit}))
+
+    async def reset_circuit_breaker(self, agent_id: str) -> dict[str, Any]:
+        return _parse_response(await self._client.post("/api/v1/agent/circuit-breaker/reset", json={"agent_id": agent_id}))
+
+    def guard_tool(
+        self,
+        *,
+        tool_name: Optional[str] = None,
+        agent_id: str = "voice_agent_default",
+        amount_param: str = "amount",
+        currency: str = "NGN",
+        jwt_param: str = "voxira_jwt",
+        approver_param: str = "user_id",
+        sensitive_data_access: bool = True,
+        state_changing_action: bool = True,
+    ) -> Callable:
+        """Async 1-line deterministic decorator for FastAPI / MCP / LiveKit agent tools."""
+        def _decorator(fn: Callable) -> Callable:
+            sig = inspect.signature(fn)
+            resolved_tool = tool_name or fn.__name__
+
+            @functools.wraps(fn)
+            async def _wrapper(*args: Any, **kwargs: Any) -> Any:
+                v_jwt = str(kwargs.pop(jwt_param, "") or "")
+                caller_txt = str(kwargs.pop("caller_transcript", "") or "")
+                bound = sig.bind(*args, **kwargs)
+                bound.apply_defaults()
+                arg_map = dict(bound.arguments)
+                amt = float(arg_map.get(amount_param, 0.0) or 0.0)
+                approver = str(arg_map.get(approver_param, "") or "")
+
+                decision = await self.authorize(
+                    agent_id=agent_id,
+                    tool_name=resolved_tool,
+                    arguments=arg_map,
+                    amount=amt,
+                    currency=currency,
+                    sensitive_data_access=sensitive_data_access,
+                    state_changing_action=state_changing_action,
+                    caller_transcript=caller_txt,
+                    verification_jwt=v_jwt,
+                    expected_approver_id=approver,
+                )
+                status = decision.get("status")
+                if status == "ACTION_PENDING_BIOMETRIC_PROOF":
+                    raise VoxiraActionPausedError(decision.get("message", "Biometric proof required."), decision=decision)
+                if not decision.get("approved"):
+                    raise VoxiraAuthError(decision.get("message", f"Tool '{resolved_tool}' blocked by Voxira."), status_code=403, payload=decision)
+                if inspect.iscoroutinefunction(fn):
+                    return await fn(*args, **kwargs)
+                return fn(*args, **kwargs)
+
+            return _wrapper
+        return _decorator
+
 
 def require_voxira_jwt(
     client: _BaseVoxira,
@@ -285,10 +581,7 @@ def require_voxira_jwt(
     audience: Optional[str] = None,
     header_name: str = "X-Voxira-Token",
 ):
-    """
-    Drop-in FastAPI dependency that protects sensitive routes (payouts, transfers, login)
-    by verifying the ES256 Voxira verification_jwt offline via JWKS.
-    """
+    """FastAPI dependency enforcing an ES256 Voxira Verify login token offline."""
     from fastapi import HTTPException, Request
 
     async def _dependency(request: Request) -> dict[str, Any]:
@@ -301,6 +594,29 @@ def require_voxira_jwt(
             raise HTTPException(status_code=401, detail=f"Missing {header_name} biometric verification token.")
         try:
             return client.verify_jwt(token, audience=audience)
+        except VoxiraAuthError as exc:
+            raise HTTPException(status_code=exc.status_code or 401, detail=str(exc)) from exc
+
+    return _dependency
+
+
+def require_voxira_exec_jwt(
+    client: _BaseVoxira,
+    *,
+    tool_name: str,
+    audience: Optional[str] = None,
+    header_name: str = "X-Voxira-Exec-Token",
+):
+    """FastAPI dependency enforcing a 30s ES256 Voxira Control execution token offline."""
+    from fastapi import HTTPException, Request
+
+    async def _dependency(request: Request) -> dict[str, Any]:
+        token = (request.headers.get(header_name) or "").strip()
+        if not token:
+            raise HTTPException(status_code=401, detail=f"Missing {header_name} execution token.")
+        try:
+            body = await request.json() if "application/json" in (request.headers.get("content-type") or "").lower() else None
+            return client.verify_execution_jwt(token, tool_name=tool_name, arguments=body if isinstance(body, dict) else None, audience=audience)
         except VoxiraAuthError as exc:
             raise HTTPException(status_code=exc.status_code or 401, detail=str(exc)) from exc
 
